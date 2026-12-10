@@ -1,0 +1,10 @@
+# Local datasets and analysis output must not be committed.
+*.csv
+*.rds
+*.RData
+.Rhistory
+.Rproj.user/
+*_cache/
+*_files/
+results/
+output/
