@@ -18,7 +18,7 @@ A two-page overview is here:
 | --- | --- |
 | [`thesis_code/`](thesis_code/) | A public copy of the R script I wrote for the dissertation, in the order the analysis was done |
 | [`pipeline/`](pipeline/) | A separate re-implementation of the analysis, written after the MSc with AI coding assistance. It is driven by configuration files, has unit and end-to-end tests, and runs on simulated data |
-| [`synthetic_v3_demo/`](synthetic_v3_demo/) | A separate R Markdown showcase of the original-style statistical workflow on artificial V3 data. The local synthetic CSV and rendered HTML are not included. |
+| [`synthetic_demo/`](synthetic_demo/) | A separate R Markdown showcase of the original-style statistical workflow using synthetic data. The local synthetic CSV and rendered HTML are not included. |
 
 ### `thesis_code/UKB.R`
 
