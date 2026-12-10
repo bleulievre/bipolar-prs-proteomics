@@ -1,0 +1,475 @@
+---
+title: "PRS–Proteomics Analysis Workflow"
+subtitle: "R coding demonstration using synthetic data"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+params:
+  run_kegg: false
+---
+
+## Overview
+
+This R Markdown report demonstrates an analysis workflow adapted from the author's MSc dissertation programming. **It uses an artificial dataset with deliberately planted PRS–protein signals. None of the displayed outputs represents actual UK Biobank results or biological discoveries.**
+
+A synthetic dataset is required locally to run the code; it is **not included in the public repository**. The synthetic dataset's exact generator has not been completely reconstructed, so this is a code demonstration rather than a fully reproducible synthetic data release.
+
+## 1. Setup and data loading
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5
+)
+library(ggplot2)
+```
+
+```{r import-data}
+# Local demonstration CSV. Never substitute real UKB participant records.
+synthetic <- read.csv("synthetic_UKB_sensitivity_v3_49239x765.csv")
+
+# Verify that we are using the expected synthetic dataset layout.
+stopifnot(nrow(synthetic) == 49239L, ncol(synthetic) == 765L)
+```
+
+## 2. Protein missingness quality control
+
+The positional selection mirrors the original code's approach: columns 34–761 correspond to 728 protein features in this synthetic layout.
+
+```{r missingness-qc}
+protein <- synthetic[, 34:761, drop = FALSE]
+na_percent <- colMeans(is.na(protein)) * 100
+
+# Retain proteins with no more than 10% missing observations.
+filtered_protein <- protein[, na_percent <= 10, drop = FALSE]
+
+qc_summary <- data.frame(
+  proteins_assessed = ncol(protein),
+  proteins_retained = ncol(filtered_protein),
+  proteins_excluded = sum(na_percent > 10)
+)
+knitr::kable(qc_summary)
+```
+
+## 3. Spearman correlation and Bonferroni screening
+
+```{r spearman}
+# Screen each protein against standardized simulated PRS.
+spearman_results <- lapply(names(filtered_protein), function(p) {
+  x <- filtered_protein[[p]]
+  y <- synthetic$prs_bp_std
+  keep <- complete.cases(x, y)
+
+  test <- cor.test(
+    x[keep], y[keep],
+    method = "spearman",
+    exact = FALSE
+  )
+
+  data.frame(
+    protein = p,
+    rho = unname(test$estimate),
+    p_value = test$p.value
+  )
+})
+spearman_results <- do.call(rbind, spearman_results)
+
+threshold <- 0.05 / nrow(spearman_results)
+significant_proteins <- spearman_results[
+  !is.na(spearman_results$p_value) &
+    spearman_results$p_value < threshold, , drop = FALSE
+]
+
+cat("Bonferroni threshold:", threshold, "\n")
+cat("Proteins selected for demonstration:", nrow(significant_proteins), "\n")
+knitr::kable(significant_proteins, digits = 5)
+```
+
+## 4. Multivariable linear regression
+
+### Recode alcohol and smoking categories
+
+The original analysis grouped smoking and alcohol categories 0/1 as non-current and 2 as current. This recoding is performed **before** fitting the extended models.
+
+```{r covariates}
+synthetic_recode <- synthetic
+
+synthetic_recode$alcoholstatus <- factor(
+  ifelse(synthetic$alcoholstatus == 2, "current", "non_current"),
+  levels = c("non_current", "current")
+)
+synthetic_recode$smokestatus <- factor(
+  ifelse(synthetic$smokestatus == 2, "current", "non_current"),
+  levels = c("non_current", "current")
+)
+
+basic_vars <- c(
+  "prs_bp_std", "age_0_0", "sex_plink", paste0("PGC", 1:8), "chip"
+)
+lifestyle_vars <- c(
+  "n_21001_0_0", "whr_0", "townsend", "alcoholstatus", "smokestatus"
+)
+cardio_vars <- c(
+  "sbp_0", "dbp_0", "stroke_0", "ht_0", "ish_0",
+  "lipidlowering_0", "htnmed_0",
+  "adj_sbp_0", "adj_dbp_0", "adj_probposs_t2dm_0"
+)
+med_vars <- c("any_antidepBL", "any_antipsychBL")
+full_covariates <- c(basic_vars, lifestyle_vars, cardio_vars, med_vars)
+
+stopifnot(all(full_covariates %in% names(synthetic_recode)))
+```
+
+### Fit models for each screened protein
+
+The original iterative R model-fitting strategy is retained inside one reusable function, avoiding duplicate code blocks.
+
+```{r regression-function}
+fit_proteins <- function(protein_names, covariates, dataset) {
+  results_list <- list()
+
+  for (protein_name in protein_names) {
+    model_formula <- reformulate(covariates, response = protein_name)
+    model <- lm(model_formula, data = dataset)
+    coef <- summary(model)$coefficients["prs_bp_std", ]
+
+    results_list[[protein_name]] <- data.frame(
+      protein = protein_name,
+      estimate = unname(coef["Estimate"]),
+      std_error = unname(coef["Std. Error"]),
+      p_value = unname(coef["Pr(>|t|)"]),
+      n = nobs(model)
+    )
+  }
+
+  do.call(rbind, results_list)
+}
+```
+
+```{r regression-models}
+selected <- significant_proteins$protein
+
+if (length(selected) == 0L) {
+  stop("No synthetic proteins passed screening; check the demonstration data.")
+}
+
+basic_v3_results <- fit_proteins(
+  selected, basic_vars, synthetic_recode
+)
+extended1_v3_results <- fit_proteins(
+  selected, c(basic_vars, lifestyle_vars), synthetic_recode
+)
+extended2_v3_results <- fit_proteins(
+  selected, c(basic_vars, lifestyle_vars, cardio_vars), synthetic_recode
+)
+extended3_v3_results <- fit_proteins(
+  selected, full_covariates, synthetic_recode
+)
+
+knitr::kable(extended3_v3_results, digits = 5)
+```
+
+## 5. Sensitivity analysis
+
+For this public demonstrator, only records with simulated mental illness status equal to 0 are retained. **Records with missing status are excluded.** This differs from the original dissertation script's missing-status handling.
+
+```{r sensitivity}
+sensitivity_recode <- synthetic_recode[
+  !is.na(synthetic_recode$anyMentalIllness) &
+    synthetic_recode$anyMentalIllness == 0,
+  , drop = FALSE
+]
+
+sensitivity_v3_results <- fit_proteins(
+  selected, full_covariates, sensitivity_recode
+)
+
+comparison_df <- merge(
+  extended3_v3_results,
+  sensitivity_v3_results,
+  by = "protein",
+  suffixes = c("_main", "_sens")
+)
+
+comparison_df$delta_beta <-
+  comparison_df$estimate_sens - comparison_df$estimate_main
+comparison_df$same_direction <-
+  sign(comparison_df$estimate_main) ==
+  sign(comparison_df$estimate_sens)
+
+knitr::kable(
+  comparison_df[, c(
+    "protein", "estimate_main", "estimate_sens",
+    "delta_beta", "same_direction"
+  )],
+  digits = 5
+)
+```
+
+### Coefficient comparison
+
+```{r beta-comparison}
+ggplot(
+  comparison_df,
+  aes(x = estimate_main, y = estimate_sens, label = protein)
+) +
+  geom_point(size = 3, color = "steelblue") +
+  geom_abline(
+    slope = 1, intercept = 0,
+    linetype = "dashed", color = "gray"
+  ) +
+  geom_text(vjust = -0.8, size = 3, check_overlap = TRUE) +
+  coord_equal() +
+  labs(
+    title = "Main vs Sensitivity Analysis (Synthetic Data)",
+    x = "Beta (Extended Model 3)",
+    y = "Beta (Sensitivity Analysis)"
+  ) +
+  theme_minimal()
+```
+
+## 6. Significance summary across analysis stages
+
+For this workflow demonstration, the initial screening Bonferroni threshold is also used to flag coefficients in subsequent models. These flags reflect **planted artificial signals** and should not be interpreted as genuine associations.
+
+```{r results-summary}
+stage_results <- list(
+  Spearman = spearman_results,
+  Basic = basic_v3_results,
+  Extended1 = extended1_v3_results,
+  Extended2 = extended2_v3_results,
+  Extended3 = extended3_v3_results,
+  Sensitivity = sensitivity_v3_results
+)
+
+protein_summary <- data.frame(protein = selected)
+
+for (stage in names(stage_results)) {
+  results <- stage_results[[stage]]
+  matched_p <- results$p_value[
+    match(protein_summary$protein, results$protein)
+  ]
+  protein_summary[[stage]] <- !is.na(matched_p) & matched_p < threshold
+}
+
+knitr::kable(protein_summary)
+```
+
+## 7. Functional enrichment
+
+The symbols here come from synthetic associations. Mapping and enrichment are presented as examples of analysis code, **not meaningful biological results**.
+
+### Gene Ontology
+
+The tested proteins are supplied as the background universe, an explicit addition in this demonstrator.
+
+```{r go-enrichment}
+go_ready <- all(vapply(
+  c("clusterProfiler", "org.Hs.eg.db"),
+  requireNamespace,
+  logical(1),
+  quietly = TRUE
+))
+
+if (go_ready && length(selected) > 0L) {
+  gene_ids <- clusterProfiler::bitr(
+    toupper(selected),
+    fromType = "SYMBOL", toType = "ENTREZID",
+    OrgDb = org.Hs.eg.db::org.Hs.eg.db
+  )
+
+  background_ids <- clusterProfiler::bitr(
+    toupper(names(filtered_protein)),
+    fromType = "SYMBOL", toType = "ENTREZID",
+    OrgDb = org.Hs.eg.db::org.Hs.eg.db
+  )
+
+  ego <- clusterProfiler::enrichGO(
+    gene = gene_ids$ENTREZID,
+    universe = background_ids$ENTREZID,
+    OrgDb = org.Hs.eg.db::org.Hs.eg.db,
+    ont = "BP",
+    pAdjustMethod = "BH",
+    readable = TRUE
+  )
+
+  go_results <- as.data.frame(ego)
+
+  if (nrow(go_results) > 0L) {
+    print(knitr::kable(head(go_results), digits = 4))
+    if (requireNamespace("enrichplot", quietly = TRUE)) {
+      print(enrichplot::dotplot(
+        ego, showCategory = 15,
+        title = "GO Enrichment (Synthetic Data)"
+      ))
+    }
+  } else {
+    cat("No GO terms passed the enrichment thresholds.\n")
+  }
+} else {
+  cat("GO packages not available or no simulated proteins selected.\n")
+}
+```
+
+### KEGG (optional)
+
+The KEGG call requires network access. It is disabled by default to avoid failing the entire HTML generation when the service is unavailable.
+
+```{r kegg-enrichment}
+if (params$run_kegg && go_ready &&
+    exists("gene_ids") && nrow(gene_ids) > 0L) {
+
+  old_timeout <- getOption("timeout")
+  options(timeout = 120)
+
+  ekegg <- tryCatch(
+    clusterProfiler::enrichKEGG(
+      gene = gene_ids$ENTREZID,
+      organism = "hsa"
+    ),
+    error = function(e) {
+      message("KEGG request failed: ", conditionMessage(e))
+      NULL
+    }
+  )
+
+  options(timeout = old_timeout)
+
+  if (!is.null(ekegg) && nrow(as.data.frame(ekegg)) > 0L) {
+    if (requireNamespace("enrichplot", quietly = TRUE)) {
+      print(
+        enrichplot::dotplot(
+          ekegg, showCategory = 3,
+          title = "KEGG Enrichment (Synthetic Data)"
+        ) + theme_minimal()
+      )
+    }
+  } else {
+    cat("No KEGG enrichment results to plot.\n")
+  }
+
+} else {
+  cat("KEGG online analysis skipped.\n")
+}
+```
+
+## 8. Descriptive statistics
+
+```{r descriptive-statistics}
+numeric_data <- synthetic[
+  vapply(synthetic, is.numeric, logical(1))
+]
+
+# Exclude synthetic IDs and incidental CSV row-number columns.
+numeric_data <- numeric_data[
+  , !names(numeric_data) %in% c("X", "n_eid"), drop = FALSE
+]
+
+summary_df <- data.frame(
+  Variable = names(numeric_data),
+  Mean = sapply(numeric_data, mean, na.rm = TRUE),
+  SD = sapply(numeric_data, sd, na.rm = TRUE),
+  Median = sapply(numeric_data, median, na.rm = TRUE),
+  Min = sapply(numeric_data, min, na.rm = TRUE),
+  Max = sapply(numeric_data, max, na.rm = TRUE),
+  NAPercent = sapply(numeric_data, function(x) {
+    mean(is.na(x)) * 100
+  })
+)
+
+knitr::kable(head(summary_df, 12), digits = 3)
+```
+
+## 9. Exploratory distributions
+
+```{r bmi-distribution}
+ggplot(synthetic, aes(x = n_21001_0_0)) +
+  geom_histogram(
+    binwidth = 1, fill = "skyblue",
+    color = "black", na.rm = TRUE
+  ) +
+  labs(title = "BMI Distribution (Synthetic Data)",
+       x = "BMI", y = "Count") +
+  theme_minimal()
+```
+
+```{r age-distribution}
+ggplot(synthetic, aes(x = age_0_0)) +
+  geom_histogram(
+    binwidth = 1, fill = "skyblue",
+    color = "black", na.rm = TRUE
+  ) +
+  labs(title = "Age Distribution (Synthetic Data)",
+       x = "Age (years)", y = "Count") +
+  theme_minimal()
+```
+
+```{r sex-distribution}
+synthetic$sex <- factor(
+  synthetic$sex_plink,
+  levels = c(1, 2),
+  labels = c("Male", "Female")
+)
+ggplot(synthetic, aes(x = sex)) +
+  geom_bar(fill = "skyblue", color = "black") +
+  labs(title = "Sex Distribution (Synthetic Data)",
+       x = "Sex", y = "Count") +
+  theme_minimal()
+```
+
+```{r smoking-distribution}
+ggplot(
+  subset(synthetic_recode, !is.na(smokestatus)),
+  aes(x = smokestatus)
+) +
+  geom_bar(fill = "skyblue", color = "black") +
+  scale_x_discrete(labels = c("Non-current", "Current")) +
+  labs(title = "Smoking Status (Synthetic Data)",
+       x = "Smoking Status", y = "Count") +
+  theme_minimal()
+```
+
+```{r alcohol-distribution}
+ggplot(
+  subset(synthetic_recode, !is.na(alcoholstatus)),
+  aes(x = alcoholstatus)
+) +
+  geom_bar(fill = "skyblue", color = "black") +
+  scale_x_discrete(labels = c("Non-current", "Current")) +
+  labs(title = "Alcohol Status (Synthetic Data)",
+       x = "Alcohol Status", y = "Count") +
+  theme_minimal()
+```
+
+```{r townsend-distribution}
+ggplot(synthetic, aes(x = townsend)) +
+  geom_histogram(
+    bins = 40, fill = "skyblue",
+    color = "black", na.rm = TRUE
+  ) +
+  labs(
+    title = "Townsend Deprivation Index (Synthetic Data)",
+    x = "Townsend Deprivation Index",
+    y = "Count"
+  ) +
+  theme_minimal()
+```
+
+## 10. Limitations
+
+- The synthetic dataset was constructed for programming demonstration rather than faithful statistical reconstruction of the UK Biobank cohort.
+- The PRS–protein signals are artificial. Selected proteins, effect estimates and enrichment do not constitute biological evidence.
+- The synthetic dataset shows boundary accumulation in age and Townsend distributions.
+- The original generator draft does not reproduce the local synthetic dataset exactly; generating a distributable replacement and validating its public-data provenance remain separate work.
+- No true UKB participant-level data or unpublished dissertation findings are present in this report's source.
+
+## 11. Session information
+
+```{r session-information}
+sessionInfo()
+```
